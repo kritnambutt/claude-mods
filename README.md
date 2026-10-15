@@ -1,1 +1,41 @@
 # claude-mods
+
+Personal Claude Code mods, published as a plugin marketplace.
+
+## Mods
+
+| Mod | What it does |
+| --- | --- |
+| [`session-meter-panel`](session-meter-panel/README.md) | A **Meter** side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits) plus inline `✎` lines in the transcript. |
+
+## Install
+
+From inside Claude Code:
+
+```
+/plugin marketplace add kritnambutt/claude-mods
+/plugin install session-meter-panel@claude-mods
+```
+
+Or try a mod from a local checkout without installing it:
+
+```bash
+git clone git@github.com:kritnambutt/claude-mods.git
+cd claude-mods
+claude --plugin-dir session-meter-panel
+```
+
+## Develop
+
+```bash
+claude plugin validate .                     # marketplace manifest
+claude plugin validate session-meter-panel   # one plugin
+```
+
+Running a plugin's tests needs `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`. See each mod's README for details.
+
+## Add a mod
+
+1. Create a folder with `.claude-plugin/plugin.json` inside it.
+2. Add an entry for it to `.claude-plugin/marketplace.json`.
+3. Run `claude plugin validate .`.

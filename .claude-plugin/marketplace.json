@@ -1,0 +1,12 @@
+{
+  "name": "claude-mods",
+  "description": "Personal Claude Code mods.",
+  "owner": { "name": "kritnambutt" },
+  "plugins": [
+    {
+      "name": "session-meter-panel",
+      "source": "./session-meter-panel",
+      "description": "Meter side pane and inline note lines for Claude Code sessions."
+    }
+  ]
+}
