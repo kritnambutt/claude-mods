@@ -1,0 +1,7 @@
+{
+  "name": "session-meter-panel",
+  "version": "0.1.0",
+  "description": "Meter side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits, heaviest tools, tip) plus inline +tokens and note lines.",
+  "author": { "name": "kritnambutt" },
+  "types": "./types/index.d.ts"
+}
