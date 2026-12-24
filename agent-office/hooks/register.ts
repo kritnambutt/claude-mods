@@ -1,0 +1,321 @@
+import type { EngineInterface, Register } from 'claude-code'
+
+import { addItem, describe, flat, hintsOf, kindOf, MAX_TURNS, newTurn, reviewPrompt } from './office'
+import type { Item, Turn } from './office'
+
+const AGENTS = { plugin: 'session-meter-panel', key: 'agents' } as const
+const CALLS = { plugin: 'session-meter-panel', key: 'calls' } as const
+const LATEST = { plugin: 'session-meter-panel', key: 'latest' } as const
+// What sends a prompt that is not the person's: an agent, a teammate (`unclassified`), another session.
+const REPORTS = ['task-notification', 'peer', 'peer-send-message', 'observer', 'unclassified']
+// skill.prompt logs the skill, the meter keeps the checklist, and the last is how an agent hands its answer back.
+const NOT_LOGGED = ['Skill', 'mcp__session-meter-panel__todo', 'SubagentHandback']
+const DAY = 86_400_000
+// How a review's own turn is named in the log; it is never what the next review looks at.
+const REVIEW = '/office review'
+// The page takes a session that has not written for three of these as closed.
+const HEARTBEAT = 15_000
+
+// One session's log, kept here and written to its file.
+let turns: Turn[] = []
+let status: { status: string; waitingFor?: string } = { status: 'idle' }
+let folder = ''
+let sessionId = ''
+let loading: Promise<void> | undefined
+let written = ''
+let writtenAt = 0
+let isWriting = false
+// The review to send, and the last one sent.
+let review = ''
+let sent = ''
+// Texts that came from an agent or another session: a turn that starts with one goes on with the person's last prompt.
+const reports = new Set<string>()
+// By agent id: the turn its run began in, and the workflow run it belongs to.
+const home = new Map<string, Turn>()
+const team: Record<string, string> = {}
+// By call id: whose call waits for the person, and for which tool.
+const needs = new Map<string, { agent: string; tool: string }>()
+const masked = new Map<string, string>()
+
+// The text with its credentials masked. Remembered, since the agents' words are asked for again each second.
+async function safe($: EngineInterface, text: string): Promise<string> {
+  let clean = masked.get(text)
+  if (clean === undefined) {
+    try {
+      clean = await $.session.redact(text.slice(0, 20_000)) // far past what is kept of any text
+    } catch {
+      clean = '[hidden]'
+    }
+    if (masked.size > 2000) masked.clear()
+    if (text.length < 500) masked.set(text, clean)
+  }
+  return clean
+}
+
+async function spent($: EngineInterface): Promise<number | undefined> {
+  try {
+    return (await $.session.usage()).cost?.usd
+  } catch {
+    return undefined
+  }
+}
+
+// The turns a session wrote before, as they stand now that nothing of them runs.
+async function load($: EngineInterface, id: string) {
+  turns = []
+  review = ''
+  try {
+    const text = await $.fs.read(`${folder}/data/${id}.js`)
+    const saved: Turn[] = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)).turns
+    for (const t of saved) {
+      t.end ??= t.at
+      for (const i of t.items) i.ms ??= 0
+    }
+    turns = saved
+  } catch {
+    // a new session: nothing to go on with
+  }
+}
+
+// /clear and /resume go on under another id, without a session.start: the log follows the id.
+async function enter($: EngineInterface): Promise<string> {
+  const id = await $.session.id()
+  if (id !== sessionId) {
+    sessionId = id
+    loading = load($, id)
+  }
+  await loading
+  return id
+}
+
+async function begin($: EngineInterface, prompt: string) {
+  const at = await $.clock.now()
+  const last = turns[turns.length - 1]
+  if (last !== undefined) last.end ??= at
+  turns = [...turns, { ...newTurn((last?.n ?? 0) + 1, prompt, at), usdAt: await spent($) }].slice(-MAX_TURNS)
+}
+
+// The turn a call belongs to: the one its agent began in, else the latest.
+async function turnFor($: EngineInterface, agentId?: string): Promise<Turn> {
+  const own = agentId === undefined ? undefined : home.get(agentId)
+  if (own !== undefined && turns.includes(own)) return own
+  if (turns.length === 0) await begin($, '')
+  return turns[turns.length - 1] as Turn
+}
+
+// This session's file for the page, when something changed or the page would take the session as closed.
+async function publish($: EngineInterface) {
+  if (folder === '' || isWriting) return
+  isWriting = true
+  try {
+    const id = await enter($)
+    const { value: agents = [] } = await $.state.get(AGENTS)
+    const { value: calls = [] } = await $.state.get(CALLS)
+    const { value: latest } = await $.state.get(LATEST)
+    const { context, cost, rateLimits, startedAt } = await $.session.usage()
+    const sizes = new Map(calls.map(c => [c.id, c.tokens]))
+    for (const t of turns) for (const i of t.items) i.tok ??= sizes.get(i.id)
+    const now = await $.clock.now()
+    const people = []
+    for (const a of agents) {
+      const todos = []
+      for (const t of a.todos ?? []) todos.push({ ...t, text: await safe($, t.text) })
+      people.push({
+        id: a.id, type: a.type, description: await safe($, a.description), model: a.model, done: a.done, failed: a.failed,
+        startedAt: a.startedAt, endedAt: a.endedAt, todos, usd: a.usd, tokens: a.peak, team: team[a.id],
+        needs: [...needs.values()].find(n => n.agent === a.id)?.tool,
+      })
+    }
+    const name = (await $.session.cwd()).split('/').pop()
+    const model = await $.session.model()
+    if (id !== sessionId) return // the session changed under this write, and `turns` is the other one's
+    const body = JSON.stringify({
+      id,
+      name,
+      startedAt,
+      ...status,
+      model,
+      effort: latest?.ultracode ? 'ultracode' : latest?.effort,
+      context,
+      usd: cost?.usd,
+      limits: rateLimits,
+      agents: people,
+      turns: turns.map(t => ({ ...t, hints: hintsOf(t) })),
+    })
+    if (body === written && now - writtenAt < HEARTBEAT) return
+    await $.fs.write(`${folder}/data/${id}.js`, `office.put(${now},${body})\n`)
+    written = body
+    writtenAt = now
+    const ids = (await $.fs.list(`${folder}/data`)).filter(f => f.name.endsWith('.js') && now - f.mtimeMs < DAY).map(f => f.name.slice(0, -3))
+    await $.fs.write(`${folder}/index.js`, `office.index(${JSON.stringify(ids)})\n`)
+  } finally {
+    isWriting = false
+  }
+}
+
+// Each second. A review goes out from here, since a command may not submit a prompt while it runs.
+async function tick($: EngineInterface) {
+  await publish($)
+  if (review !== '') {
+    sent = review
+    review = ''
+    void $.prompt.submit({ text: sent, asUser: true })
+  }
+}
+
+// The folder every session of this plugin shares. Any local page can run a script whose path it knows, and the logs are
+// scripts (a file:// page can load nothing else), so the name is random and kept in the store, which is no script.
+async function shared($: EngineInterface, data: string): Promise<string> {
+  await $.store.set('folder', crypto.randomUUID(), { ifVersion: 0 })
+  return `${data}/${await $.store.get('folder')}`
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'office',
+      description: 'Open the agent office in the browser; "/office review" has Claude review your last prompt',
+      argumentHint: '[review]',
+    })
+    const data = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
+    if (data !== undefined) {
+      const to = await shared($, data)
+      for (const f of ['index.html', 'app.js', 'art.js']) await $.fs.write(`${to}/${f}`, await $.fs.read(`${$.plugin.root}/web/${f}`))
+      folder = to
+      await enter($)
+      $.clock.every(1000, () => tick($))
+      const now = await $.clock.now()
+      const old = (await $.fs.exists(`${to}/data`)) ? await $.fs.list(`${to}/data`) : []
+      for (const f of old.filter(f => f.kind === 'file' && now - f.mtimeMs > 7 * DAY)) {
+        try {
+          await $.fs.remove(`${to}/data/${f.name}`)
+        } catch {
+          // another session that is starting too removed it first
+        }
+      }
+    }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'office' }, async ($, e) => {
+    if (folder === '') return { text: 'The office could not start: this session has no plugin data folder. Start Claude Code again.' }
+    if (e.args.trim() === 'review') {
+      const turn = [...turns].reverse().find(t => t.end !== undefined && t.items.length > 0 && t.prompt !== REVIEW)
+      if (turn === undefined) return { text: 'Nothing to review yet: no finished prompt has used a tool.' }
+      review = reviewPrompt(turn)
+      return { text: `Reviewing prompt #${turn.n}.` }
+    }
+    await publish($)
+    const page = `${folder}/index.html`
+    const isOpened = await $.process.run(['open', page]).then(r => r.exitCode === 0, () => false)
+    return { text: isOpened ? 'Agent office opened in the browser.' : `Open this in a browser: ${page}` }
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    const isReport = e.isMeta === true || REPORTS.includes(e.origin.kind)
+    const entered = await next(e)
+    if (isReport) {
+      if (reports.size > 200) reports.clear()
+      reports.add(e.text)
+      if (entered.text !== undefined) reports.add(entered.text)
+    } else if (e.turnId !== undefined && status.status === 'busy' && turns.length > 0) {
+      // Typed over a running turn: it may be handed to that turn, with no start of its own.
+      const at = await $.clock.now()
+      addItem(await turnFor($), { id: `prompt-${at}`, k: 'prompt', tool: 'Prompt', label: flat(await safe($, e.text), 200), at, ms: 0 })
+    }
+
+    return entered
+  }).catch(($, e, next) => next(e))
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) home.set(e.agentId, await turnFor($))
+    else {
+      await enter($)
+      if (e.text !== '' && !reports.has(e.text)) await begin($, e.text === sent ? REVIEW : (await safe($, e.text)).slice(0, 600))
+    }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('tool.call', async ($, e, next) => {
+    if (NOT_LOGGED.includes(e.tool)) return next(e)
+    const { label, detail, file } = describe(e.tool, e as Record<string, unknown>)
+    const item: Item = {
+      id: e.tool_use_id, k: kindOf(e.tool), tool: e.tool, label: flat(await safe($, label), 90), at: await $.clock.now(),
+      ...(detail !== undefined && { detail: flat(await safe($, detail), 200) }),
+      ...(file !== undefined && { file: await safe($, file) }),
+      ...(e.agentId !== undefined && { agent: e.agentId }),
+    }
+    addItem(await turnFor($, e.agentId), item)
+    try {
+      const ran = await next(e)
+      item.bad = ran.deny !== undefined || ran.isError === true
+      return ran
+    } finally {
+      item.ms = (await $.clock.now()) - item.at
+      needs.delete(e.tool_use_id)
+    }
+  }).catch(($, e, next) => next(e))
+
+  // The call a permission prompt is for: marked from the ask until the tool starts, or tool.call ends on a refusal.
+  on('classic.PermissionRequest', ($, e, next) => {
+    const call = turns.flatMap(t => t.items).find(i => i.agent === e.agent_id && i.tool === e.tool_name && i.ms === undefined && !needs.has(i.id))
+    if (call?.agent !== undefined) needs.set(call.id, { agent: call.agent, tool: call.tool })
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+  on('tool.run', ($, e, next) => {
+    needs.delete(e.tool_use_id)
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('skill.prompt', async ($, e, next) => {
+    const at = await $.clock.now()
+    addItem(await turnFor($), { id: `skill-${at}`, k: 'skill', tool: 'Skill', label: e.skill, at, ms: 0, tok: Math.round(e.text.length / 4) })
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('agent.spawn', async ($, e, next) => {
+    const started = await next(e)
+    if (started.agentId !== undefined && e.workflow !== undefined) team[started.agentId] = e.workflow.runId
+
+    return started
+  }).catch(($, e, next) => next(e))
+
+  on('turn.step', async function* ($, e, next) {
+    const result = yield* next(e)
+    const u = result.usage
+    if (e.agentId === undefined && u !== null) {
+      const t = await turnFor($)
+      t.model = u.model
+      t.input += u.input_tokens
+      t.output += u.output_tokens
+      t.read += u.cache_read_input_tokens
+      t.write += u.cache_creation_input_tokens
+    }
+
+    return result
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      const t = await turnFor($)
+      const usd = await spent($)
+      t.end = await $.clock.now()
+      t.reason = e.reason
+      if (usd !== undefined && t.usdAt !== undefined && usd >= t.usdAt) t.usd = usd - t.usdAt
+      t.answer = (await safe($, e.answer)).slice(0, 600)
+    }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('session.state', ($, e, next) => {
+    status = { status: e.status, ...(e.waitingFor !== undefined && { waitingFor: e.waitingFor }) }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+}
