@@ -1,7 +1,7 @@
 {
   "name": "session-meter-panel",
-  "version": "0.1.0",
-  "description": "Meter side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits, heaviest tools, tip) plus inline +tokens and note lines.",
+  "version": "0.2.0",
+  "description": "Band above the prompt (effort and ultracode buttons, each agent's task and checklist) and a Meter side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits, heaviest tools, tip) plus inline +tokens and note lines.",
   "author": { "name": "kritnambutt" },
   "types": "./types/index.d.ts"
 }

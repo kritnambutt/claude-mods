@@ -7,6 +7,11 @@
       "name": "session-meter-panel",
       "source": "./session-meter-panel",
       "description": "Meter side pane and inline note lines for Claude Code sessions."
+    },
+    {
+      "name": "agent-office",
+      "source": "./agent-office",
+      "description": "A pixel-art office in the browser: every session, its agents and checklists, the limits, and what each prompt set off."
     }
   ]
 }

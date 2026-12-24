@@ -6,7 +6,8 @@ Personal Claude Code mods, published as a plugin marketplace.
 
 | Mod | What it does |
 | --- | --- |
-| [`session-meter-panel`](session-meter-panel/README.md) | A **Meter** side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits) plus inline `✎` lines in the transcript. |
+| [`session-meter-panel`](session-meter-panel/README.md) | Effort and ultracode buttons and each agent's task and checklist above the prompt, a **Meter** side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits) plus inline `✎` lines in the transcript. |
+| [`agent-office`](agent-office/README.md) | A pixel-art office in the browser: every open session, its agents and their checklists, the 5h and weekly limits, and what each prompt set off (tools, skills, files, web). `/office` opens it, `/office review` has Claude review your last prompt. Needs `session-meter-panel`. |
 
 ## Install
 
@@ -15,6 +16,7 @@ From inside Claude Code:
 ```
 /plugin marketplace add kritnambutt/claude-mods
 /plugin install session-meter-panel@claude-mods
+/plugin install agent-office@claude-mods
 ```
 
 Or try a mod from a local checkout without installing it:
@@ -22,7 +24,7 @@ Or try a mod from a local checkout without installing it:
 ```bash
 git clone git@github.com:kritnambutt/claude-mods.git
 cd claude-mods
-claude --plugin-dir session-meter-panel
+claude --plugin-dir session-meter-panel --plugin-dir agent-office
 ```
 
 ## Develop
