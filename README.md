@@ -6,7 +6,7 @@ Personal Claude Code mods, published as a plugin marketplace.
 
 | Mod | What it does |
 | --- | --- |
-| [`session-meter-panel`](session-meter-panel/README.md) | A **Meter** side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits) plus inline `✎` lines in the transcript. |
+| [`session-meter-panel`](session-meter-panel/README.md) | Effort and ultracode buttons and each agent's task and checklist above the prompt, a **Meter** side pane (model, cost, context window, cache health, cost per step, agents, 5h/7d limits) plus inline `✎` lines in the transcript. |
 
 ## Install
 

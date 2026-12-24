@@ -1,5 +1,5 @@
 // Pure helpers for the meter pane, kept apart from the hooks so tests can reach them.
-import type { AgentRun, Kind, SkillLoad, Step } from '../types'
+import type { AgentRun, Kind, Latest, SkillLoad, Step, Todo } from '../types'
 
 export const WARN_AT = 0.9
 
@@ -10,9 +10,26 @@ export const size = (n: number): string => {
   return String(Math.round(n))
 }
 
+// The most an image costs: one token per 28x28 pixel patch, up to this many (platform docs, "Vision").
+const IMAGE_MAX = 4784
+
+type Media = { dimensions?: { displayWidth?: number; displayHeight?: number } }
+
+// Characters / 4, but an image's base64 counts as the image's own tokens, not as text.
 export const estimateTokens = (value: unknown): number => {
+  let media = 0
   try {
-    return Math.round(JSON.stringify(value ?? '').length / 4)
+    const text = JSON.stringify(value ?? '', function (this: Media, key: string, v: unknown) {
+      // A file's or an MCP image's bytes, a notebook cell's, or the data URI a Bash command printed.
+      const isMedia = typeof v === 'string' && v.length > 1000 &&
+        (/^data:image\/[\w.+-]+;base64,/.test(v) || (/^(base64|data|image_data)$/.test(key) && /^[\w+/=-]+$/.test(v.slice(0, 1000))))
+      if (!isMedia) return v
+      const { displayWidth: w, displayHeight: h } = this.dimensions ?? {}
+      // shortcut: media with no size (a PDF, an MCP image) counts as one full image, count pages if PDFs matter
+      media += w && h ? Math.min(IMAGE_MAX, Math.ceil(w / 28) * Math.ceil(h / 28)) : IMAGE_MAX
+      return ''
+    })
+    return Math.round(text.length / 4) + media
   } catch {
     return 0
   }
@@ -148,7 +165,7 @@ export const modelLabel = (id: string): string => {
   return `${name} ${m[2]}${m[3] ? `.${m[3]}` : ''}`
 }
 
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 // Effort as filled cells, like the status line's ▮▮▯▯▯: low is 1 of 5, max is 5.
 export const effortBar = (effort: string): { filled: string; empty: string } => {
@@ -299,4 +316,63 @@ export const skillLoads = (skills: ReadonlyArray<SkillLoad | string>): SkillLoad
 export const ruleName = (path: string): string => {
   const file = path.split('/').pop() ?? path
   return /\/\.claude\/rules\//.test(path) ? file.replace(/(\.instructions)?\.md$/, '') : file
+}
+
+// What a command's transcript row says /effort changed: the level, ultracode, or nothing.
+export const effortFrom = (text: string): Partial<Pick<Latest, 'effort' | 'ultracode'>> => {
+  const level = text.match(/^<local-command-stdout>Set effort level to (\w+)/)?.[1]
+  const ultra = text.match(/^<local-command-stdout>Ultracode (on|off)\b/)?.[1]
+  return { ...(level && { effort: level }), ...(ultra && { ultracode: ultra === 'on' }) }
+}
+
+// The checklist as the model sent it, made safe to draw: one line each, 20 steps at most.
+export const cleanTodos = (input: unknown): Todo[] =>
+  (Array.isArray(input) ? input : [])
+    .filter(t => typeof t?.text === 'string' && t.text.trim() !== '')
+    .slice(0, 20)
+    .map(t => ({
+      text: t.text.replace(/\s+/g, ' ').trim().slice(0, 80),
+      status: t.status === 'in_progress' || t.status === 'completed' ? t.status : 'pending',
+    }))
+
+export const todoMark = (status: Todo['status']): string => ({ pending: '☐', in_progress: '◐', completed: '☑' })[status]
+
+export const stepsDone = (todos: Todo[]): string => `${todos.filter(t => t.status === 'completed').length}/${todos.length}`
+
+// What a checklist still has to do, on one line.
+export const todosLeft = (todos: Todo[]): string => {
+  const left = todos.filter(t => t.status !== 'completed')
+  return left.length === 0 ? '☑ all steps done' : left.map(t => `${todoMark(t.status)} ${t.text}`).join('  ')
+}
+
+export const elapsed = (ms: number): string => {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  return m < 60 ? `${m}m${String(s % 60).padStart(2, '0')}s` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`
+}
+
+export const MAX_RUNS = 100
+
+const NEW_RUN: Omit<AgentRun, 'id'> = {
+  toolUseId: '', type: 'agent', description: '', model: '',
+  requests: 0, input: 0, output: 0, read: 0, write: 0, peak: 0, returned: 0, usd: 0, done: false,
+}
+
+// Adds a run, or fills in the one with its id. A full list drops its oldest finished run, never one still working.
+export const putRun = (runs: AgentRun[], run: Pick<AgentRun, 'id'> & Partial<AgentRun>): AgentRun[] => {
+  if (runs.some(r => r.id === run.id)) return runs.map(r => (r.id === run.id ? { ...r, ...run } : r))
+  const list = [...runs, { ...NEW_RUN, ...run }]
+  const oldest = list.length > MAX_RUNS ? list.findIndex(r => r.done) : -1
+  return list.filter((_, i) => i !== oldest)
+}
+
+// The latest chat's agents: everything still running, then what ended since the prompt, newest first.
+// A run that never made a request here (a remote agent's, a teammate's in its own terminal pane) sends no end
+// either, so it leaves with the chat that spawned it.
+export const chatAgents = (runs: AgentRun[], since: number) => {
+  const running = runs.filter(r => !r.done && (r.requests > 0 || (r.startedAt ?? since) >= since))
+  const ended = runs.filter(r => r.done && (r.endedAt ?? 0) >= since).reverse()
+  const rows = [...running, ...ended]
+  return { rows, running: running.length, ended: ended.length, usd: rows.reduce((sum, r) => sum + r.usd, 0) }
 }

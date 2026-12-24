@@ -5,7 +5,8 @@ import {
   sessionHitPercent, size, stepCosts, stepsLeft, tip, trimNote, until, usd,
 } from './meter'
 import {
-  actionLabel, agentScores, costByKind, keptOut, kindOf, priceUsage, ruleName, skillLoads, stepAction,
+  actionLabel, agentScores, chatAgents, cleanTodos, costByKind, effortFrom, elapsed, estimateTokens, keptOut, kindOf, priceUsage, putRun, ruleName,
+  skillLoads, stepAction, stepsDone, todosLeft,
 } from './meter'
 import type { AgentRun, Step } from '../types'
 
@@ -167,4 +168,65 @@ test('skills and rules read with their names', () => {
   expect(ruleName('/r/.claude/rules/backend.instructions.md')).toBe('backend')
   expect(ruleName('/r/.claude/rules/activation-signal.md')).toBe('activation-signal')
   expect(ruleName('/r/CLAUDE.md')).toBe('CLAUDE.md')
+})
+
+test('an image counts as its own tokens, not as its base64 text', () => {
+  const base64 = 'A'.repeat(680_000)
+  const read = (dimensions?: object) => estimateTokens({ type: 'image', file: { base64, type: 'image/png', dimensions } })
+  expect(read({ displayWidth: 1000, displayHeight: 1000 })).toBeLessThan(1400)
+  expect(read({ displayWidth: 9000, displayHeight: 9000 })).toBeLessThan(4900)
+  expect(read()).toBeLessThan(4900)
+  // Long text under the same key is still text.
+  expect(estimateTokens({ data: 'some words '.repeat(1000) })).toBeGreaterThan(2700)
+})
+
+test('effort and ultracode are read from what /effort printed, and from nothing else', () => {
+  const out = (text: string) => effortFrom(`<local-command-stdout>${text}</local-command-stdout>`)
+  expect(out('Ultracode on (this session only): dynamic workflows on every task.')).toEqual({ ultracode: true })
+  expect(out('Ultracode off. Effort stays medium.')).toEqual({ ultracode: false })
+  expect(out('Set effort level to xhigh (saved as your default)')).toEqual({ effort: 'xhigh' })
+  expect(out("Ultracode isn't available on Haiku")).toEqual({})
+  expect(effortFrom('Ultracode on')).toEqual({})
+})
+
+test('a checklist from the model is made safe to draw', () => {
+  expect(cleanTodos('nope')).toEqual([])
+  expect(cleanTodos([null, { text: ' ' }, { text: 'read\n  it', status: 'in_progress' }, { text: 'b', status: 'weird' }])).toEqual([
+    { text: 'read it', status: 'in_progress' },
+    { text: 'b', status: 'pending' },
+  ])
+  const todos = cleanTodos([{ text: 'a', status: 'completed' }, { text: 'b', status: 'in_progress' }, { text: 'c' }])
+  expect(stepsDone(todos)).toBe('1/3')
+  expect(todosLeft(todos)).toBe('◐ b  ☐ c')
+  expect(todosLeft(cleanTodos([{ text: 'a', status: 'completed' }]))).toBe('☑ all steps done')
+})
+
+test('the latest chat shows running agents first, then what ended since the prompt', () => {
+  const run = (id: string, done: boolean, endedAt?: number) => ({ id, done, endedAt, usd: 1 }) as AgentRun
+  const chat = chatAgents([run('old', true, 5), run('a', true, 20), run('b', false), run('c', true, 30)], 10)
+  expect(chat.rows.map(r => r.id)).toEqual(['b', 'c', 'a'])
+  expect([chat.running, chat.ended, chat.usd]).toEqual([1, 2, 3])
+  expect([elapsed(9_000), elapsed(72_000), elapsed(3_900_000)]).toEqual(['9s', '1m12s', '1h05m'])
+})
+
+test('an image in Bash output or a notebook cell is not counted as text', () => {
+  const b64 = 'A'.repeat(200_000)
+  expect(estimateTokens({ stdout: `data:image/png;base64,${b64}`, isImage: true })).toBeLessThan(5000)
+  expect(estimateTokens({ cells: [{ image: { image_data: b64 } }] })).toBeLessThan(5000)
+  expect(estimateTokens({ stdout: b64 })).toBeGreaterThan(49_000)
+})
+
+test('a full list drops the oldest finished run, never one still working', () => {
+  let runs = putRun([], { id: 'long' })
+  for (let i = 0; i < 120; i++) runs = putRun(runs, { id: `s${i}`, done: true })
+  expect(runs.length).toBe(100)
+  expect(runs[0]?.id).toBe('long')
+  expect(runs[1]?.id).toBe('s21')
+  expect(putRun(runs, { id: 'long', type: 'Explore' })[0]).toMatchObject({ type: 'Explore', done: false })
+})
+
+test('a run never heard from here leaves with the chat that spawned it', () => {
+  const runs = putRun(putRun([], { id: 'remote', startedAt: 10 }), { id: 'local', startedAt: 10, requests: 1 })
+  expect(chatAgents(runs, 5).running).toBe(2)
+  expect(chatAgents(runs, 20).rows.map(r => r.id)).toEqual(['local'])
 })
