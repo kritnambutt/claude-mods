@@ -1,7 +1,7 @@
 {
   "name": "agent-office",
-  "version": "0.1.0",
-  "description": "A pixel-art office in the browser: every open session, its agents and their checklists, the 5h and weekly limits, and what each prompt set off (tools, skills, files, web).",
+  "version": "0.2.0",
+  "description": "A pixel-art office in the browser: every open session of Claude Code and Codex, its agents and their checklists, the 5h and weekly limits, and what each prompt set off (tools, skills, files, web).",
   "author": { "name": "kritnambutt" },
   "dependencies": ["session-meter-panel"]
 }

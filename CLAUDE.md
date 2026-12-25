@@ -19,7 +19,7 @@ claude --plugin-dir session-meter-panel --plugin-dir agent-office   # try the mo
 
 - `plugin test` refuses to run without `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` (function hooks are early access in this build). The tests import from `claude-code/testing`, not a normal test runner. No single-test command has been confirmed.
 - A session started with `--plugin-dir` reloads the mod when its files change, at the end of the turn that made the edit.
-- The `validate` and `test` commands work the same for `agent-office`.
+- The `validate` and `test` commands work the same for `agent-office`. Its server has a check of its own: `python3 agent-office/server_test.py`.
 - There is no package.json, build step or linter. `tsconfig.json` only feeds type checking.
 
 ## session-meter-panel architecture
@@ -43,13 +43,19 @@ Things that span files:
 
 ## agent-office architecture
 
-A function-hooks plugin that writes files, and a static page that reads them. There is no server, and the page cannot reach a session.
+A function-hooks plugin that writes files, and a static page that reads them, over `server.py` (http://localhost:5070) or as a file. The page cannot reach a session.
 
 - `hooks/register.ts`: logs prompts, tool calls and skills, reads the agents from `session-meter-panel`'s state (`plugin.json` `dependencies`), and once a second writes `data/<session>.js` when something changed. `hooks/office.ts` has the pure helpers: the log's shape, its caps, the hints and the review prompt.
+- `hooks/codex.ts`: turns the lines of a Codex log into the same turns. `followCodex` in `register.ts` reads the logs and writes `data/codex-<id>.js`.
+- `server.py`: started by `/office`, detached from the session.
 - `web/`: the page (`index.html`, `app.js`), copied to the plugin's data folder at each session start. `web/art.js` is a bundle of Habblaud's drawing code (MIT, see `LICENSE-habblaud`). Don't hand-edit it.
 
 Things that span files:
 - **The data are scripts** (`office.put(...)`) since a `file://` page can load nothing else. Any local page could run them, so the folder's name is random and kept in `$.store`.
+- **Any web site can load a script from localhost,** so the server gives the logs only to its own page (`Sec-Fetch-Site`, `Host`). Keep that check on every new path.
+- **What an agent is shown with** is its brief (`briefs`: instruction, tool counts, answer) and its own items, never the turn's prompt, which is the main conversation's. Briefs are read back from the session's file on resume.
+- **A turn's items are shared by everyone in it:** when it is full, whoever has the most gives one up (`addItem`).
+- **One session reads the Codex logs for all:** the one named in `codex.txt`, until it stops renewing it.
 - **Mask, then cut:** `$.session.redact` runs before any text is shortened, as half a credential is no longer recognised.
 - **A turn opens in `turn.start`,** not in `prompt.submit`, which also fires for a prompt typed over a running turn. An agent's calls go to the turn its run began in.
 - **The log follows the session id:** `/clear` and `/resume` change it without a `session.start` (`enter`).

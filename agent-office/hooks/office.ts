@@ -17,7 +17,11 @@ export type Item = {
   agent?: string
 }
 
-// One prompt and what followed. `dropped` counts the first items that made room, `usdAt` is the session's cost as it began.
+// What the page shows of one agent beside the meter's numbers: the instruction it got, the prompt (`turn`) it was started
+// in, how often it called each tool (its kept items are only the latest), and the answer it handed back.
+export type Brief = { prompt?: string; turn: number; tools: Record<string, number>; answer?: string }
+
+// One prompt and what followed. `dropped` counts the main conversation's first items that made room, `usdAt` is the session's cost as it began.
 export type Turn = {
   n: number
   prompt: string
@@ -38,7 +42,9 @@ export type Turn = {
 
 // shortcut: the page reads these again each second, so a session keeps this much; write a file per turn if more is wanted
 export const MAX_TURNS = 12
-export const MAX_ITEMS = 150
+export const MAX_ITEMS = 300
+// Of an agent's instruction and of its answer.
+export const MAX_TEXT = 3000
 
 export const newTurn = (n: number, prompt: string, at: number): Turn =>
   ({ n, prompt, at, input: 0, output: 0, read: 0, write: 0, items: [], dropped: 0 })
@@ -59,6 +65,15 @@ export const flat = (text: string, max: number): string => {
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
 
+// The project a folder belongs to: its own name, or for a worktree Claude Code made inside a project, that project's.
+export const projectOf = (cwd: string): string => (cwd.split('/.claude/worktrees/')[0] ?? cwd).split('/').filter(Boolean).pop() ?? cwd
+
+// What the person wrote, out of the envelope a claude.ai project puts around it. Any other prompt as it is.
+export const words = (text: string): string => {
+  const said = /<wake [\s\S]*?<message [^>]*trigger="true"[^>]*>([\s\S]*?)(?:<attachment |<\/message>|$)/.exec(text)?.[1]?.trim()
+  return said ? said.replaceAll('&#34;', '"').replaceAll('&#39;', "'").replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&') : text
+}
+
 // What a call is for, in its own words: Claude's description of a command first, then what it acts on. Uncut.
 export const describe = (tool: string, input: Record<string, unknown>): { label: string; detail?: string; file?: string } => {
   const pick = (...keys: string[]) => keys.map(k => input[k]).find(v => typeof v === 'string' && v.trim() !== '') as string | undefined
@@ -70,11 +85,18 @@ export const describe = (tool: string, input: Record<string, unknown>): { label:
 }
 
 export const addItem = (turn: Turn, item: Item): void => {
-  // A call that still runs stays: the page shows what everyone does now from it.
-  const oldest = turn.items.length < MAX_ITEMS ? -1 : turn.items.findIndex(i => i.ms !== undefined)
-  if (oldest >= 0) {
-    turn.items.splice(oldest, 1)
-    turn.dropped++
+  if (turn.items.length >= MAX_ITEMS) {
+    // Whoever has the most steps gives one up, so a busy agent leaves the others theirs. A call that still runs stays:
+    // the page shows what everyone does now from it.
+    const ended = turn.items.filter(i => i.ms !== undefined)
+    const sizes = new Map<string | undefined, number>()
+    for (const i of ended) sizes.set(i.agent, (sizes.get(i.agent) ?? 0) + 1)
+    const most = Math.max(...sizes.values())
+    const oldest = ended.find(i => sizes.get(i.agent) === most)
+    if (oldest !== undefined) {
+      turn.items.splice(turn.items.indexOf(oldest), 1)
+      if (oldest.agent === undefined) turn.dropped++
+    }
   }
   turn.items.push(item)
 }
