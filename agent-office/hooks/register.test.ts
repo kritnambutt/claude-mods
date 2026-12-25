@@ -2,24 +2,31 @@ import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
-import type { Turn } from './office'
+import type { Brief, Turn } from './office'
 
 const FROM = { origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as const
 
 // An engine around the mod: a disk, a clock, a session. `log` is what the page would read.
 const office = async ($: Engine, on: On, saved: Record<string, string> = {}) => {
   const files: Record<string, string> = { ...saved }
-  const o = { id: 's-1', usd: 0, now: 1_000_000_000, opened: [] as string[], prompts: [] as string[], canRemove: true, exitCode: 0, second: () => {}, arrived: () => {} }
+  const o = { id: 's-1', usd: 0, now: 1_000_000_000, opened: [] as string[], prompts: [] as string[], canRemove: true, exitCode: 0, isServed: false, canServe: true, store: { folder: 'room' } as Record<string, unknown>, second: () => {}, arrived: () => {} }
   on('clock.now', () => ({ value: (o.now += 10) }))
   on('clock.every', () => new Promise(done => (o.second = () => done({ value: undefined } as never))))
   on('command.register', () => ({ value: undefined }) as never)
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data' } }))
   on('process.run', (_, e) => {
-    o.opened.push((e as unknown as { argv: string[] }).argv.join(' '))
-    return { value: { exitCode: o.exitCode, stdout: '', stderr: '' } } as never
+    const { argv } = e as unknown as { argv: string[] }
+    if (argv[0] === 'open') o.opened.push(argv.join(' '))
+    if (argv.some(a => a.includes('nohup'))) o.isServed = o.canServe
+    if (argv[0] === 'kill') o.isServed = false
+    return { value: { exitCode: argv[0] === 'open' ? o.exitCode : 0, stdout: argv[0] === 'curl' && o.isServed ? 'room' : '', stderr: '' } } as never
   })
-  on('store.set', () => ({ value: { isSet: false, version: 1 } }) as never)
-  on('store.get', () => ({ value: 'room' }) as never)
+  on('store.set', (_, e) => {
+    const { key, value } = e as unknown as { key: string; value: unknown }
+    if (key !== 'folder') o.store[key] = value
+    return { value: { isSet: true, version: 1 } } as never
+  })
+  on('store.get', (_, e) => ({ value: o.store[(e as unknown as { key: string }).key] }) as never)
   on('fs.exists', () => ({ value: true }))
   on('fs.list', () => ({ value: Object.keys(files).filter(f => f.startsWith('/data/room/data/')).map(f => ({ name: f.slice(16), kind: 'file', size: 1, mtimeMs: f.includes('old') ? 0 : o.now })) }) as never)
   on('fs.read', (_, e) => {
@@ -53,6 +60,8 @@ const office = async ($: Engine, on: On, saved: Record<string, string> = {}) => 
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('tool.call', () => ({ result: {} }))
+  on('agent.report', (_, e) => ({ text: e.text }))
+  on('skill.prompt', (_, e) => ({ text: e.text }))
   const command = (args = '') => $.command.run({ command: 'office', args, ...FROM })
   const say = async (text: string, turnId: string, kind = 'composer') => {
     await $.prompt.submit({ text, origin: { kind }, wait: true } as never)
@@ -62,7 +71,7 @@ const office = async ($: Engine, on: On, saved: Record<string, string> = {}) => 
   const log = async () => {
     await command()
     const file = files[`/data/room/data/${o.id}.js`] ?? ''
-    return JSON.parse(file.slice(file.indexOf('{'), file.lastIndexOf('}') + 1)) as { name: string; limits: unknown; agents: Array<{ needs?: string }>; turns: Turn[] }
+    return JSON.parse(file.slice(file.indexOf('{'), file.lastIndexOf('}') + 1)) as { name: string; limits: unknown; agents: Array<{ needs?: string } & Partial<Brief>>; turns: Turn[] }
   }
   const start = () => $.session.start({ cwd: '/home/me/shop', surface: 'terminal', isInteractive: true })
   await start()
@@ -87,10 +96,25 @@ test('a prompt, what it set off and the agents reach the page file, with credent
 
 test('/office says it opened only when it did', async ($, on) => {
   const o = await office($, on)
-  expect(await o.command()).toMatchObject({ text: 'Agent office opened in the browser.' })
-  expect(o.opened).toEqual(['open /data/room/index.html'])
+  expect(await o.command()).toMatchObject({ text: 'Agent office opened in the browser: http://localhost:5070' })
+  expect(o.opened).toEqual(['open http://localhost:5070'])
   o.exitCode = 1
-  expect(await o.command()).toMatchObject({ text: expect.stringContaining('/data/room/index.html') })
+  expect(await o.command('start')).toMatchObject({ text: 'Open this in a browser: http://localhost:5070' })
+})
+
+test('the server comes back with the next session until it is stopped, and without it the file still opens', async ($, on) => {
+  const o = await office($, on)
+  expect(o.isServed).toBe(false)
+  await o.command('start')
+  o.isServed = false // the computer was off
+  await o.start()
+  await o.command()
+  expect(o.isServed).toBe(true)
+  o.files['/data/room/server.pid'] = '42'
+  expect(await o.command('stop')).toMatchObject({ text: 'Agent office server stopped.' })
+  expect([o.isServed, o.store.isServing]).toEqual([false, false])
+  o.canServe = false
+  expect(await o.command()).toMatchObject({ text: expect.stringContaining('/data/room/index.html (http://localhost:5070 could not start') })
 })
 
 test('a prompt typed over a running turn gets its own turn when it starts, and costs stay apart', async ($, on) => {
@@ -123,6 +147,33 @@ test('an agent works for the prompt that started it, and its report opens no tur
   expect(turns.map(t => [t.prompt, t.items.length])).toEqual([['spawn', 1], ['what is 2+2', 0]])
 })
 
+test('an agent has its own instruction, calls and answer, apart from the prompt that started it', async ($, on) => {
+  const o = await office($, on)
+  await o.say('research cars', 't1')
+  await $.turn.start({ text: 'Find the hunter2 cars', turnId: 'a', agentId: 'a1' })
+  await $.tool.call({ tool: 'WebSearch', mode: 'standard', query: 'cars', agentId: 'a1' })
+  await $.tool.call({ tool: 'WebSearch', mode: 'standard', query: 'more cars', agentId: 'a1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'a', reason: 'answer', agentId: 'a1' })
+  await $.agent.report({ agentId: 'a1', subagentType: 'Explore', status: 'completed', text: 'Found 3, hunter2', provider: { plugin: 'engine', tier: 'core' } } as never)
+  await o.end('three cars', 't1')
+  const first = await o.log()
+  expect(first.agents[0]).toMatchObject({ prompt: 'Find the [REDACTED] cars', turn: 1, tools: { WebSearch: 2 }, answer: 'Found 3, [REDACTED]' })
+  expect(first.turns[0]).toMatchObject({ prompt: 'research cars', answer: 'three cars' })
+  // Woken by a message in a later turn: the instruction stays, the message is a step, and the old answer is gone.
+  await o.say('go on', 't2')
+  await $.turn.start({ text: 'Also find vans', turnId: 'b', agentId: 'a1' })
+  const second = await o.log()
+  expect(second.agents[0]).toMatchObject({ prompt: 'Find the [REDACTED] cars', turn: 1 })
+  expect(second.agents[0]?.answer).toBeUndefined()
+  expect(second.turns[1]?.items).toMatchObject([{ k: 'prompt', label: 'Also find vans', agent: 'a1' }])
+})
+
+test("an agent's brief is still there when its session is resumed", async ($, on) => {
+  const saved = 'office.put(1,{"id":"s-1","agents":[{"id":"a1","prompt":"look","turn":1,"tools":{"Read":3},"answer":"ok"}],"turns":[{"n":1,"prompt":"p","at":1,"items":[]}]})\n'
+  const o = await office($, on, { '/data/room/data/s-1.js': saved })
+  expect((await o.log()).agents[0]).toMatchObject({ prompt: 'look', turn: 1, tools: { Read: 3 }, answer: 'ok' })
+})
+
 test('/resume goes on with the log the session has, and /clear starts an empty one', async ($, on) => {
   const o = await office($, on, old('s-2', 'before'))
   await o.say('here', 't1')
@@ -141,7 +192,7 @@ test('an old log that is already gone stops nothing', async ($, on) => {
   o.canRemove = false
   Object.assign(o.files, old('old', 'x'))
   await o.start()
-  expect(await o.command()).toMatchObject({ text: 'Agent office opened in the browser.' })
+  expect(await o.command()).toMatchObject({ text: expect.stringContaining('opened in the browser') })
 })
 
 test('a review waits for a finished prompt, then goes out on the next second and has a turn of its own', async ($, on) => {
